@@ -1,20 +1,43 @@
 import numpy as np
 import pandas as pd
+from implicit.als import AlternatingLeastSquares
 from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.preprocessing import normalize
+from threadpoolctl import threadpool_limits
 
-BATCH = 192
 
-
-def _word_vectors(text):
+def _tfidf(text):
     return TfidfVectorizer(token_pattern=r"(?u)\b[а-яёa-z]{4,}\b", min_df=3,
                            max_df=.15, sublinear_tf=True, max_features=50000,
                            dtype=np.float32).fit_transform(text)
 
 
-def _top(matrix, k):
-    return np.argsort(-matrix, axis=1, kind="stable")[:, :k]
+def _project(words, cfg):
+    model = TruncatedSVD(n_components=cfg.svd_dim, n_iter=6, random_state=cfg.seed)
+    return normalize(model.fit_transform(words))
+
+
+def _als(likes, cfg):
+    with threadpool_limits(limits=1, user_api="blas"):
+        model = AlternatingLeastSquares(
+            factors=cfg.factors, regularization=cfg.regularization, alpha=cfg.alpha,
+            iterations=cfg.als_iterations, random_state=cfg.seed,
+            use_gpu=False, num_threads=cfg.threads,
+        )
+        model.fit(likes, show_progress=False)
+    assert len(model.item_factors) == likes.shape[1]
+    return normalize(model.item_factors)
+
+
+def _neighbors(vectors, anchors, k):
+    scores = vectors[anchors] @ vectors.T
+    rows = np.arange(len(anchors))[:, None]
+    scores[rows[:, 0], anchors] = -np.inf
+    top = np.argsort(-scores, axis=1, kind="stable")[:, :k]
+    selected = np.zeros(scores.shape, dtype=bool)
+    selected[rows, top] = scores[rows, top] > 0
+    return scores, selected
 
 
 def _row_cosine(x, i, j):
@@ -26,56 +49,45 @@ def _row_cosine(x, i, j):
 
 
 def build_pairs(data, cfg):
-    x = (data.history > 0).astype(np.float32)
-    exposed = abs(data.history).astype(np.float32)
-    degree = x.sum(axis=0).A1
-    views = exposed.sum(axis=0).A1
-    base_rate = degree.sum() / views.sum()
-    ctr = (degree + 30 * base_rate) / (views + 30)
-    transition = normalize(x, norm="l1", axis=1)
-    penalty = degree ** (-cfg.beta)
-    title = data.meta.title
-    lead = _word_vectors(title + " " + title + " " + data.meta.content.str[:450])
+    likes = (data.history > 0).astype(np.float32)
+    degree = likes.sum(axis=0).A1
+    views = data.history.getnnz(axis=0).astype(np.float32)
+    prior = degree.sum() / views.sum()
+    ctr = (degree + 20 * prior) / (views + 20)
+    factors = _als(likes, cfg)
+    words = _tfidf(data.meta.title + " " + data.meta.content.str[:450])
+    text = _project(words, cfg)
     chunks = []
-    for left in range(0, x.shape[1], BATCH):
-        stop = min(left + BATCH, x.shape[1])
-        anchors = np.arange(left, stop)
-        rows = np.arange(len(anchors))
-        from_items = x[:, left:stop].T.tocsr()
-        walk = (from_items @ transition).toarray() * penalty / degree[anchors, None]
-        lexical = (lead[left:stop] @ lead.T).toarray()
-        walk[rows, anchors] = lexical[rows, anchors] = -1
-        graph_top, text_top = _top(walk, cfg.graph_k), _top(lexical, cfg.text_k)
-        mask = np.zeros(walk.shape, np.uint8)
-        mask[rows[:, None], graph_top] = 1
-        mask[rows[:, None], text_top] += 2
-        mask[lexical <= 0] &= 1
-        mask[walk <= 0] &= 2
-        r, j = np.nonzero(mask)
+    for left in range(0, len(degree), 192):
+        anchors = np.arange(left, min(left + 192, len(degree)))
+        als_cos, from_als = _neighbors(factors, anchors, cfg.als_k)
+        svd_cos, from_text = _neighbors(text, anchors, cfg.text_k)
+        r, j = np.nonzero(from_als | from_text)
         i = anchors[r]
-        co = (from_items @ x).toarray()[r, j]
-        shown = (from_items @ exposed).toarray()[r, j]
+        co = (likes[:, anchors].T @ likes).toarray()[r, j]
+        audience = co / np.sqrt(degree[i] * degree[j])
+        audience *= np.where(co >= 2, co / (co + 10), 0)
         chunks.append(pd.DataFrame({
-            "anchor": i.astype(np.int32), "item": j.astype(np.int32), "source": mask[r, j],
-            "rp3": walk[r, j], "lead_cos": lexical[r, j],
-            "co": co, "graph_cos": co / np.sqrt(degree[i] * degree[j]),
-            "conditional": (co + 15 * ctr[j]) / (shown + 15), "shown": shown,
+            "anchor": i.astype(np.int32), "item": j.astype(np.int32),
+            "source": from_als[r, j].astype(np.uint8) + 2 * from_text[r, j].astype(np.uint8),
+            "als_cos": als_cos[r, j], "svd_cos": svd_cos[r, j],
+            "audience": audience, "log_shared": np.log1p(co),
             "likes_i": degree[i], "likes_j": degree[j], "views_j": views[j],
             "ctr_i": ctr[i], "ctr_j": ctr[j],
         }))
     pairs = pd.concat(chunks, ignore_index=True)
-    assert not (pairs.anchor == pairs.item).any()
+    i, j = pairs.anchor.values, pairs.item.values
+    assert not (i == j).any()
     assert not pairs.duplicated(["anchor", "item"]).any()
-    chars = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 4), min_df=3,
-                            sublinear_tf=True, dtype=np.float32).fit_transform(title)
-    pairs["title_cos"] = _row_cosine(chars, pairs.anchor.values, pairs.item.values)
+    pairs["tfidf_cos"] = _row_cosine(words, i, j)
+    pairs["min_likes"] = np.minimum(degree[i], degree[j])
+    pairs["max_likes"] = np.maximum(degree[i], degree[j])
     return pairs
 
 
 def label_pairs(pairs, meta, cfg):
-    words = _word_vectors(meta.content)
-    encoder = TruncatedSVD(n_components=cfg.lsa_dim, n_iter=6, random_state=cfg.seed)
-    latent = normalize(encoder.fit_transform(words))
+    words = _tfidf(meta.content)
+    latent = _project(words, cfg)
     i, j = pairs.anchor.values, pairs.item.values
     lex = _row_cosine(words, i, j)
     sem = np.empty_like(lex)
@@ -83,4 +95,4 @@ def label_pairs(pairs, meta, cfg):
         s = slice(start, start + 8192)
         sem[s] = np.einsum("ij,ij->i", latent[i[s]], latent[j[s]])
     linked = (lex >= .10) | ((lex >= .035) & (sem >= .60))
-    return pd.DataFrame({"body_cos": lex, "lsa_cos": sem, "linked": linked}, index=pairs.index)
+    return pd.DataFrame({"body_cos": lex, "body_svd_cos": sem, "linked": linked}, index=pairs.index)

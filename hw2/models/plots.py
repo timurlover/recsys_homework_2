@@ -69,13 +69,13 @@ def plot_eda(data):
 
 def plot_final(table):
     with plt.rc_context(STYLE):
-        fig, axes = plt.subplots(1, 2, figsize=(12.5, 3.3), sharey=True, layout="constrained")
+        fig, axes = plt.subplots(1, 2, figsize=(12.5, 3.8), sharey=True, layout="constrained")
         fig.get_layout_engine().set(wspace=.06)
         y = np.arange(len(table))
         for ax, metric in zip(axes, ["NDCG@10", "Recall@10"]):
             _format_axes(ax, "x")
             vals = table[metric].to_numpy()
-            bars = ax.barh(y, vals, height=.56, color=[GRAY, "#92B5D9", BLUE, TEAL])
+            bars = ax.barh(y, vals, height=.56, color=[GRAY, "#92B5D9", BLUE, "#43A79D", TEAL])
             ax.set_title(metric)
             upper = max(vals.max(), .0001)
             ax.set_xlim(0, 1.34 * upper)

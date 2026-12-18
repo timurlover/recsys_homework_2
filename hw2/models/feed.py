@@ -1,50 +1,119 @@
 import numpy as np
 import pandas as pd
+from catboost import CatBoostClassifier
 
 from .metrics import score_topk
-from .rankers import pair_lookup
+from .rankers import pair_lookup, parameters, training_users
 
 POPULAR = "Популярность"
 RAW = "Релевантность без фильтра"
 REL = "Релевантность с фильтром"
 ATTR = "Аттрактивность с фильтром"
+FINAL = "Персональный CatBoost"
 
 
-def _top(ids, weights, seen, m):
-    score = np.bincount(ids, weights=weights, minlength=len(seen))
-    score[seen] = 0
-    valid = np.flatnonzero(score > 0)
-    order = np.argsort(-score[valid], kind="stable")[:m]
-    return valid[order].astype(np.int32)
+def _rrf(pairs, col, cfg):
+    rank = pairs.groupby("anchor")[col].rank(method="first", ascending=False)
+    return 1.0 / (cfg.rrf_constant + rank.to_numpy())
 
 
-def recommend(known, history, pairs, cfg, *, with_attr=True):
-    n_users, n_items = known.shape
+def _top(ids, scores, m):
+    order = np.argsort(-scores, kind="stable")[:m]
+    return ids[order].astype(np.int32)
+
+
+def _candidates(known, history, pairs, cfg, users, *, ranked):
+    n_items = history.shape[1]
     lookup = pair_lookup(pairs, n_items, False)
-    pop = (history > 0).sum(axis=0).A1
-    by_pop = np.argsort(-pop, kind="stable")
-    item, keep, rel = pairs.item.values, pairs.keep.values, pairs.rel.values
-    if with_attr:
-        attr = pairs.attr.values
-        assert np.isfinite(attr[keep]).all()
-    names = [POPULAR, RAW, REL] + ([ATTR] if with_attr else [])
-    feeds = {name: [] for name in names}
+    item, keep = pairs.item.values, pairs.keep.values
+    assert np.all(np.diff(pairs.anchor.values.astype(np.int64) * n_items + item) > 0)
+    rel = _rrf(pairs, "rel", cfg)
+    likes = (history > 0).getnnz(axis=0)
+    views = history.getnnz(axis=0)
+    ctr = (likes + 20 * likes.sum() / views.sum()) / (views + 20)
+    if ranked:
+        attr = _rrf(pairs, "attr", cfg)
+        assert np.isfinite(attr[keep]).all() and np.isnan(attr[~keep]).all()
     seen = np.zeros(n_items, dtype=bool)
-    m = cfg.candidate_limit
-    for u in range(n_users):
+    for u in users:
         s = slice(known.indptr[u], known.indptr[u+1])
         rated = known.indices[s]
-        seen[rated] = True
         anchors = rated[known.data[s] == 1]
+        seen[rated] = True
         ix = lookup[anchors].ravel()
         ix = ix[ix >= 0]
-        feeds[POPULAR].append(by_pop[~seen[by_pop]][:m].astype(np.int32))
-        feeds[RAW].append(_top(item[ix], rel[ix], seen, m))
-        ix = ix[keep[ix]]
-        feeds[REL].append(_top(item[ix], rel[ix], seen, m))
-        if with_attr:
-            feeds[ATTR].append(_top(item[ix], attr[ix], seen, m))
+        ix = ix[~seen[item[ix]]]
         seen[rated] = False
+        raw = np.bincount(item[ix], weights=rel[ix], minlength=n_items)
+        before = np.flatnonzero(raw)
+        ix = ix[keep[ix]]
+        cand = item[ix]
+        support = np.bincount(cand, minlength=n_items)
+        ids = np.flatnonzero(support)
+        rel_sum = np.bincount(cand, weights=rel[ix], minlength=n_items)[ids]
+        features = None
+        if ranked:
+            attr_sum = np.bincount(cand, weights=attr[ix], minlength=n_items)[ids]
+            best_rel, best_attr = np.zeros((2, n_items))
+            np.maximum.at(best_rel, cand, rel[ix])
+            np.maximum.at(best_attr, cand, attr[ix])
+            features = np.column_stack([
+                rel_sum, attr_sum, best_rel[ids], best_attr[ids], support[ids],
+                np.full(len(ids), len(anchors)), likes[ids], views[ids], ctr[ids],
+            ]).astype(np.float32)
+        yield u, rated, before, raw[before], ids, rel_sum, features
+
+
+def fit_personal(data, pairs, cfg):
+    _, users = training_users(len(data.users), cfg)
+    rows, labels = [], []
+    h, a = data.history, data.learn
+    for u, _, _, _, ids, _, x in _candidates(h, h, pairs, cfg, users, ranked=True):
+        s = slice(a.indptr[u], a.indptr[u+1])
+        _, take, observed = np.intersect1d(ids, a.indices[s], assume_unique=True, return_indices=True)
+        if take.size:
+            rows.append(x[take])
+            labels.append((a.data[s][observed] > 0).astype(np.int8))
+    y = np.concatenate(labels)
+    model = CatBoostClassifier(loss_function="Logloss", **parameters(cfg, cfg.final_steps, cfg.seed))
+    model.fit(np.vstack(rows), y)
+    stats = {"Пользователи": len(rows), "Примеры": len(y),
+             "0": int((y == 0).sum()), "1": int(y.sum())}
+    return model, stats
+
+
+def _predict_batch(model, batch, cfg):
+    lengths = np.array([len(ids) for ids, _ in batch])
+    if lengths.sum():
+        scores = model.predict_proba(np.vstack([x for _, x in batch]), thread_count=cfg.threads)[:, 1]
+    else:
+        scores = np.empty(0)
+    chunks = np.split(scores, np.cumsum(lengths)[:-1])
+    return [_top(ids, part, cfg.candidate_limit) for (ids, _), part in zip(batch, chunks)]
+
+
+def recommend(known, history, pairs, cfg, model=None):
+    pop = (history > 0).getnnz(axis=0)
+    by_pop = np.argsort(-pop, kind="stable")
+    names = [POPULAR, RAW, REL] + ([ATTR, FINAL] if model is not None else [])
+    feeds = {name: [] for name in names}
+    m = cfg.candidate_limit
+    seen = np.zeros(len(pop), dtype=bool)
+    batch = []
+    users = range(known.shape[0])
+    rows = _candidates(known, history, pairs, cfg, users, ranked=model is not None)
+    for u, rated, before, raw, ids, rel, x in rows:
+        seen[rated] = True
+        feeds[POPULAR].append(by_pop[~seen[by_pop]][:m].astype(np.int32))
+        seen[rated] = False
+        feeds[RAW].append(_top(before, raw, m))
+        feeds[REL].append(_top(ids, rel, m))
+        if model is not None:
+            feeds[ATTR].append(_top(ids, x[:, 1], m))
+            batch.append((ids, x))
+            if len(batch) == 96 or u == len(users) - 1:
+                feeds[FINAL].extend(_predict_batch(model, batch, cfg))
+                batch.clear()
     return feeds
 
 
@@ -104,7 +173,7 @@ def evaluate(feeds, targets, cfg):
 def paired_intervals(per_user, seed, repeats=1000):
     rng = np.random.default_rng(seed)
     out = []
-    for lhs, rhs in [(REL, RAW), (ATTR, REL), (ATTR, POPULAR)]:
+    for lhs, rhs in [(REL, RAW), (ATTR, REL), (FINAL, ATTR), (FINAL, POPULAR)]:
         diff = (per_user[lhs] - per_user[rhs]).iloc[:, :2]
         values = diff.to_numpy()
         means = np.empty((repeats, 2))
