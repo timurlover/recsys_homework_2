@@ -2,7 +2,7 @@
 
 **Пейсахов Эйтан Иридович** · Домашнее задание 2
 
-[Скачать архив Дзена, около 728 МиБ](https://www.dropbox.com/s/5ugsinj434yzmu6/zen_dataset.tar.gz?dl=1). SHA-256 файла `zen_dataset.tar.gz` для выполненного эксперимента — `fccb1606c88648bfb991a92d15f94fa0fd789ccb0e1f74111f14915c28dcfeb3`.
+[Скачать архив Дзена, около 728 МиБ](https://www.dropbox.com/s/5ugsinj434yzmu6/zen_dataset.tar.gz?dl=1).
 
 ## Подготовка
 
