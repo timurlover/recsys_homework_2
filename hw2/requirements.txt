@@ -8,3 +8,7 @@ ipykernel==6.29.5
 nbformat==5.10.4
 nbclient==0.10.2
 jupyterlab==4.4.3
+implicit==0.7.3
+catboost==1.2.8
+threadpoolctl==3.6.0
+ipywidgets==8.1.7
