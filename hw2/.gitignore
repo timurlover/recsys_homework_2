@@ -1,0 +1,31 @@
+# Данные и промежуточные результаты
+data/
+zen_dataset/
+*.csv
+*.tsv
+*.gz
+*.zip
+*.parquet
+*.feather
+*.npy
+*.npz
+*.pkl
+*.pickle
+*.joblib
+*.pt
+*.pth
+*.onnx
+*.cbm
+weights/
+checkpoints/
+artifacts/
+# Окружение, логи и кеши
+.env
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.log
+.ipynb_checkpoints/
+.cache/
+.DS_Store
