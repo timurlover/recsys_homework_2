@@ -1,0 +1,13 @@
+.DS_Store
+.idea/
+.vscode/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+data/
+zen_dataset/
+*.tar.gz
+*.gz
+*.zip
