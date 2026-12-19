@@ -1,4 +1,3 @@
-# Данные и промежуточные результаты
 data/
 zen_dataset/
 *.csv
@@ -19,7 +18,6 @@ zen_dataset/
 weights/
 checkpoints/
 artifacts/
-# Окружение, логи и кеши
 .env
 .venv/
 venv/
